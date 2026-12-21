@@ -3,7 +3,8 @@
 //! Vive en la bandeja (en la Mac, en la barra de arriba) y escucha SOLO en 127.0.0.1:3517.
 //! K360 le manda el PDF y el recuadro que la persona dibujó en el modal; KuantaSign muestra una
 //! ventanita con quién firma y el PIN, firma en formato PAdES con sello de tiempo del SINPE y le
-//! devuelve el PDF firmado. Solo atiende a los sitios de Kuanta (lista ORIGENES y las cuentas de Finance 360).
+//! devuelve el PDF firmado. Solo atiende a Payroll360 y Finance 360 (sus dominios y el dominio
+//! propio de cada cliente, que confirma la plataforma). Se actualiza solo desde GitHub.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod firma;
@@ -18,23 +19,64 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 const PUERTO: u16 = 3517;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Sitios que pueden pedir firmas. Cualquier otro recibe 403.
+/// Desarrollo local. Cualquier otro sitio pasa por las reglas de abajo; si no, recibe 403.
 const ORIGENES: &[&str] = &[
-    "https://payroll.kuantabridge.com",
-    "https://finance360.cr",
     "http://localhost:50001",
     "http://127.0.0.1:50001",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 ];
 
-/// Además de la lista, cualquier cuenta de Finance 360 (https://<cuenta>.finance360.cr).
-fn origen_permitido(origen: &str) -> bool {
-    if ORIGENES.contains(&origen) { return true; }
-    match origen.strip_prefix("https://").and_then(|h| h.strip_suffix(".finance360.cr")) {
-        Some(sub) => !sub.is_empty() && sub.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')),
-        None => false,
+/// Payroll360 y Finance 360: el dominio y cualquier subdominio (las empresas y cuentas).
+const DOMINIOS: &[&str] = &["payroll360lite.com", "finance360.cr"];
+
+/// Para el dominio propio de una empresa: cada plataforma dice si es de uno de sus clientes.
+const CONSULTAS: &[&str] = &[
+    "https://payroll360lite.com/api/public/kuantasign/origen",
+    "https://finance360.cr/api/public/kuantasign/origen",
+];
+
+/// El host de un origen https sin puerto ni ruta, en minúsculas y con etiquetas válidas.
+fn host_https(origen: &str) -> Option<String> {
+    let h = origen.strip_prefix("https://")?.to_ascii_lowercase();
+    let valido = !h.is_empty() && h.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    valido.then_some(h)
+}
+
+/// https://<dominio> o https://<algo>.<dominio> de Payroll360 o Finance 360.
+fn de_nuestros_dominios(origen: &str) -> bool {
+    host_https(origen).is_some_and(|h| DOMINIOS.iter().any(|d| h == *d || h.ends_with(&format!(".{d}"))))
+}
+
+/// Respuestas de las plataformas: sí se guarda una hora; no, cinco minutos; sin respuesta, nada.
+static RESPUESTAS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, (bool, std::time::Instant)>>> = std::sync::OnceLock::new();
+
+fn dominio_propio_de_un_cliente(origen: &str) -> bool {
+    let Some(host) = host_https(origen) else { return false };
+    let respuestas = RESPUESTAS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some((si, cuando)) = respuestas.lock().unwrap().get(&host) {
+        if cuando.elapsed() < Duration::from_secs(if *si { 3600 } else { 300 }) { return *si; }
     }
+    let agente = ureq::AgentBuilder::new().timeout(Duration::from_secs(4)).build();
+    let origen = format!("https://{host}");
+    let mut contesto = false;
+    for url in CONSULTAS {
+        match agente.get(url).query("origen", &origen).call() {
+            Ok(r) => {
+                contesto = true;
+                let si = r.into_string().ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["data"]["permitido"].as_bool()) == Some(true);
+                if si { respuestas.lock().unwrap().insert(host, (true, std::time::Instant::now())); return true; }
+            }
+            Err(ureq::Error::Status(..)) => contesto = true,
+            Err(_) => {}
+        }
+    }
+    if contesto { respuestas.lock().unwrap().insert(host, (false, std::time::Instant::now())); }
+    false
+}
+
+fn origen_permitido(origen: &str) -> bool {
+    ORIGENES.contains(&origen) || de_nuestros_dominios(origen) || dominio_propio_de_un_cliente(origen)
 }
 
 #[derive(Deserialize)]
@@ -179,24 +221,60 @@ fn servidor(app: AppHandle) {
 
 #[cfg(test)]
 mod pruebas {
-    use super::origen_permitido;
+    use super::{de_nuestros_dominios, host_https, ORIGENES};
     #[test]
-    fn origenes() {
-        assert!(origen_permitido("https://payroll.kuantabridge.com"));
-        assert!(origen_permitido("https://grupoempresarial.finance360.cr"));
-        assert!(origen_permitido("https://app.finance360.cr"));
-        assert!(origen_permitido("https://finance360.cr"));
-        assert!(!origen_permitido("http://grupoempresarial.finance360.cr"));
-        assert!(!origen_permitido("https://.finance360.cr"));
-        assert!(!origen_permitido("https://malo.finance360.cr.evil.com"));
-        assert!(!origen_permitido("https://evilfinance360.cr"));
-        assert!(!origen_permitido("https://a/b.finance360.cr"));
+    fn dominios_de_payroll_y_finance() {
+        assert!(de_nuestros_dominios("https://grupoempresarial.payroll360lite.com"));
+        assert!(de_nuestros_dominios("https://payroll360lite.com"));
+        assert!(de_nuestros_dominios("https://grupoempresarial.finance360.cr"));
+        assert!(de_nuestros_dominios("https://finance360.cr"));
+        assert!(de_nuestros_dominios("https://Grupo.Payroll360lite.com"));
+        assert!(!de_nuestros_dominios("http://grupoempresarial.payroll360lite.com"));
+        assert!(!de_nuestros_dominios("https://.payroll360lite.com"));
+        assert!(!de_nuestros_dominios("https://malo.payroll360lite.com.evil.com"));
+        assert!(!de_nuestros_dominios("https://evilpayroll360lite.com"));
+        assert!(!de_nuestros_dominios("https://evilfinance360.cr"));
+        assert!(!de_nuestros_dominios("https://a/b.finance360.cr"));
+        assert!(!de_nuestros_dominios("https://payroll360lite.com:8443"));
+        assert!(!de_nuestros_dominios(""));
+    }
+    #[test]
+    fn host_de_un_origen() {
+        assert_eq!(host_https("https://Payroll.Kuantabridge.com").as_deref(), Some("payroll.kuantabridge.com"));
+        assert_eq!(host_https("https://payroll.kuantabridge.com/x"), None);
+        assert_eq!(host_https("https://payroll.kuantabridge.com:443"), None);
+        assert_eq!(host_https("http://payroll.kuantabridge.com"), None);
+        assert_eq!(host_https("https://a..b.com"), None);
+    }
+    #[test]
+    fn sin_dominios_de_clientes_fijos() {
+        assert!(ORIGENES.iter().all(|o| o.starts_with("http://localhost") || o.starts_with("http://127.0.0.1")));
+    }
+}
+
+/// Busca una versión nueva en GitHub al minuto de arrancar y después cada 6 horas. La baja,
+/// comprueba que venga firmada con nuestra llave, la instala y se reabre; nunca a mitad de una firma.
+async fn actualizar_solo(app: AppHandle) {
+    use tauri_plugin_updater::UpdaterExt;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    loop {
+        if let Ok(actualizador) = app.updater() {
+            if let Ok(Some(nueva)) = actualizador.check().await {
+                while PENDIENTE.lock().unwrap().is_some() { tokio::time::sleep(Duration::from_secs(30)).await; }
+                if nueva.download_and_install(|_, _| {}, || {}).await.is_ok() {
+                    while PENDIENTE.lock().unwrap().is_some() { tokio::time::sleep(Duration::from_secs(30)).await; }
+                    app.restart();
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
     }
 }
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .invoke_handler(tauri::generate_handler![datos_pedido, firmar_con_pin, cancelar])
         .setup(|app| {
@@ -221,6 +299,7 @@ fn main() {
 
             let h = app.handle().clone();
             std::thread::spawn(move || servidor(h));
+            tauri::async_runtime::spawn(actualizar_solo(app.handle().clone()));
             Ok(())
         })
         .build(tauri::generate_context!())
